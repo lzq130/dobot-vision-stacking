@@ -1,0 +1,36 @@
+# E6 连续叠放。路径相对本文件。指定标定文件时，填写完整文件名。
+paths:
+  calibration_file: null
+  xy_results: data/xy/results
+  xy_reports: data/xy/reports
+  logs: logs
+
+ip: 192.168.5.1
+dashboard: 29999
+feedback: 30004
+
+# 自适应标定，棋盘内角点和格宽（mm）
+board: [11, 8]
+square_mm: 10
+xy_travel_speed: 30    #8-30
+
+# 同轴工具，单位 mm。在图像窗按 z 后按 y 确认，连同接触姿态更新。
+contact_flange_z: 92.7189
+stack_z_offset: -1.4   # 负值更低，允许 -2.0 到 2.0
+tool_radius: 35.0      # 实测最大半径，待测时设为 null
+
+# 速度 mm/s，高度 mm
+speed: 50
+contact_speed: 8
+clearance: 45
+lift: 20
+
+# 吸盘端口、极性和等待秒数
+output: 1
+active: 1
+suction_s: 0.7
+release_s: 0.6
+
+# 程序维护区，勿手动填写
+station: {compression: 0.0, confirmed_xy: 1948ecf4858d7eb2b78fed517b91c84d1aa65dfe7d4e3fcbb2bb72223ec2da8f, geometry: measured_v1}
+contact: {"contact_pose": [[-0.9999999999756306, -1.2246149031875434e-16, -6.981317007920608e-06, 210.5664], [-1.2246063537925347e-16, 1.0, -1.2246149031875434e-16, -116.2937], [6.981317007920608e-06, -1.2246063537925347e-16, -0.9999999999756306, 92.7189], [0.0, 0.0, 0.0, 1.0]], "contact_joints": [-9.157512664794922, -34.40601348876953, -138.919677734375, 83.32374572753906, 90.00137329101562, 80.84152221679688], "contact_at": "2026-12-25T20:55:51", "signature": "193683a2954e59d600b8d18b9ad22fc928017183c7065e7ee7b3c09d87a54574"}

@@ -1,0 +1,29 @@
+# --- 运行日志与数据 ---
+logs/
+*.log
+data/
+docs/
+
+# --- Markdown 文档 ---
+AGENTS.md
+README.md
+使用说明.md
+程序工作流程.md
+
+# --- Python 缓存与虚拟环境 ---
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+venv/
+.venv/
+env/
+
+# --- IDE 配置 (PyCharm / VS Code) ---
+.idea/
+.vscode/
+
+
+
+# --- 临时/本地文档（如不需要提交到仓库，可取消下方注释） ---
+项目重构方案_20261229/
