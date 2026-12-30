@@ -14,7 +14,8 @@ board: [11, 8]
 square_mm: 10
 xy_travel_speed: 30    #8-30
 
-# 同轴工具，单位 mm。更换 XY 结果时沿用。需要重记接触 Z 时按 c 再按 y，补偿归零。
+# 同轴工具，单位 mm。所有 XY 结果都直接使用这里的 Z、补偿和半径。
+# 只有需要重新标定 Z 时，才在图像窗按 c 再按 y，补偿归零。
 contact_flange_z: 92.7189
 stack_z_offset: -1.4   # 负值更低，允许 -2.0 到 2.0
 tool_radius: 35.0      # 实测最大半径，待测时设为 null

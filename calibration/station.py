@@ -49,12 +49,9 @@ def load_station(cfg, log):
         vertical(pose)
         require(joints.shape == (6,) and np.isfinite(joints).all(), "接触关节记录无效")
         require(abs(pose[2, 3] - z) < 1e-6, "接触 Z 与原姿态不一致，请恢复记录")
-        if record["signature"] == contact_signature(cfg, params["serial"], contact):
-            c.update(contact, contact_flange_z=z)
-        else:
-            c.update(tool_radius=0.0, stack_z_offset=0.0, station_changed=True)
-            log("设备、工具配置或接触记录不匹配，请先核对控制器、相机、吸盘端口和极性。"
-                "如需重记，请按 c，完成后核对半径和补偿。")
+        # XY 标定和接触 Z 分开管理。启动时始终沿用 config.yaml 的现场参数。
+        # contact.signature 只在按 c 重记时更新，不参与新 XY 文件的选择。
+        c.update(contact, contact_flange_z=z)
     return c
 
 
