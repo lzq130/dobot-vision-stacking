@@ -274,7 +274,7 @@ class QueueBoundary(unittest.TestCase):
         self.robot.abort.set()
         self.robot.fault = "队列暂停"
         win = SimpleNamespace(robot=self.robot, camera=Mock(), log=Mock(), run=Mock(),
-                              pending_z=False, busy=False, stopping=None)
+                              pending=None, busy=False, stopping=None)
         StackTask.command(win, "s")
         self.assertIn("按 r 重连", win.log.call_args.args[0])
         win.run.assert_not_called()

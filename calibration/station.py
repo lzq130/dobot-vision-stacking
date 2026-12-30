@@ -15,9 +15,8 @@ def selected_file(cfg):
 
 
 def contact_signature(cfg, serial, contact):
-    """只绑定原设备、抓取设置和接触记录。重新求解手眼不改变这一签名。"""
-    keys = ("ip", "dashboard", "feedback", "speed", "contact_speed", "clearance",
-            "lift", "output", "active", "suction_s", "release_s")
+    """只绑定设备、工具和接触记录。速度、高度和等待时间由运动流程单独校验。"""
+    keys = ("ip", "dashboard", "feedback", "output", "active")
     device = {key: cfg[key] for key in keys}
     return exchange.digest([device, serial, cfg["station"]["geometry"],
                             cfg["station"]["compression"], contact])
@@ -39,8 +38,7 @@ def load_station(cfg, log):
     radius = cfg["tool_radius"]
     radius = 0 if radius is None else decimal_field(radius, 0, 500, "实测末端半径")
     offset = decimal_field(cfg["stack_z_offset"], -2, 2, "Z 补偿")
-    c = dict(cfg, **params, compression=compression, tool_radius=radius, stack_z_offset=offset,
-             xy_digest=exchange.digest(info), pending_xy=False)
+    c = dict(cfg, **params, compression=compression, tool_radius=radius, stack_z_offset=offset)
     record = cfg["contact"]
     z = cfg["contact_flange_z"]
     c["contact_flange_z"] = None
@@ -53,25 +51,11 @@ def load_station(cfg, log):
         require(abs(pose[2, 3] - z) < 1e-6, "接触 Z 与原姿态不一致，请恢复记录")
         if record["signature"] == contact_signature(cfg, params["serial"], contact):
             c.update(contact, contact_flange_z=z)
-            c["pending_xy"] = cfg["station"].get("confirmed_xy") != c["xy_digest"]
-            if c["pending_xy"]:
-                log("XY 标定已变更，已保留接触 Z、补偿和半径，等待确认末端安装。")
         else:
             c.update(tool_radius=0.0, stack_z_offset=0.0, station_changed=True)
-            log("设备、抓取设置或接触记录不匹配，请按 z 重新记录，再核对半径和补偿。")
+            log("设备、工具配置或接触记录不匹配，请先核对控制器、相机、吸盘端口和极性。"
+                "如需重记，请按 c，完成后核对半径和补偿。")
     return c
-
-
-def confirm_mount(cfg, original, file=CONFIG):
-    """只保存操作者确认过的 XY 结果身份，不写入任何工具尺寸或姿态。"""
-    require(cfg.get("pending_xy") and cfg.get("contact_flange_z") is not None,
-            "没有可复用的接触记录")
-    _, info = exchange.load_result(selected_file(original))
-    require(exchange.digest(info) == cfg["xy_digest"], "标定已再次改变，请重启后核对")
-    station = dict(original["station"], confirmed_xy=cfg["xy_digest"])
-    save_contact(file, original, {"station": station})
-    cfg.update(station=station, pending_xy=False)
-    return "已确认末端安装未变，沿用原接触 Z、补偿和半径。未启动搬运。"
 
 
 def record_z(robot, cfg, original, file=CONFIG):
@@ -82,17 +66,15 @@ def record_z(robot, cfg, original, file=CONFIG):
     robot.guard(True)
     contact = {k: record[k] for k in ("contact_pose", "contact_joints", "contact_at")}
     contact["signature"] = contact_signature(original, cfg["serial"], contact)
-    station = dict(original["station"], confirmed_xy=cfg["xy_digest"])
-    changes = dict(contact_flange_z=record["contact_flange_z"], contact=contact,
-                   stack_z_offset=0.0, station=station)
-    if cfg.get("station_changed") or cfg.get("pending_xy"):
+    changes = dict(contact_flange_z=record["contact_flange_z"], contact=contact, stack_z_offset=0.0)
+    if cfg.get("station_changed"):
         changes["tool_radius"] = None
     save_contact(file, original, changes)
     cfg.pop("station_changed", None)
-    cfg.update(record, contact=contact, station=station, pending_xy=False)
+    cfg.update(record, contact=contact)
     if "tool_radius" in changes:
         cfg["tool_radius"] = 0.0
-    return f"已记录桌面接触 Z {pose[2,3]:.4f} mm，补偿已归零，请手动回到观察位"
+    return f"已记录桌面接触 Z {pose[2,3]:.4f} mm，补偿已归零。请核对半径和补偿，再返回观察位。"
 
 
 def current_station(robot, camera, cfg):

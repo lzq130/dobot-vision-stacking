@@ -3,7 +3,7 @@ from time import perf_counter
 import numpy as np
 import cv2 as cv
 from camera.realsense_camera import registered
-from calibration.contact import direct, motion_xyz, origin, visual_tip
+from calibration.contact import direct, motion_xyz, origin, static_flange, vertical, visual_tip
 from dataclasses import replace
 from robot.suction import suction
 from vision.coordinate import require, apply, distance, delta, camera_pose
@@ -12,6 +12,90 @@ from vision.verification import trial, placed, carried, check_tabletop, Placemen
 from planner import Step, validate, route, plan, confirm_selection, stack_on, clear, motion_steps
 from planner import continuous, empty_support, SelectionError, stack_routes
 from vision.layout import transfer_issue
+
+
+def check_home_height(c, pose):
+    """记录和回程采用同一高度下限，重记接触 Z 后也要重新核对。"""
+    require(direct(c), "缺少有效接触 Z，请先按 c 记录桌面高度")
+    require(25 <= c["clearance"] <= 100, "原点净空配置越界")
+    minimum = origin(c) + 20 + c["clearance"]
+    require(pose[2, 3] >= minimum,
+            f"原点高度不足，法兰 Z {pose[2, 3]:.4f} mm，最低要求 {minimum:.4f} mm")
+
+
+def check_home_start(reference, pose, joints):
+    """等待确认和倒计时期间沿用相同的起点偏差判据。"""
+    start, start_q = reference
+    d, angle = distance(start, pose)
+    require(d <= 0.05 and angle <= 0.05 and np.max(abs(joints - start_q)) < 0.5,
+            "起始位姿或关节发生变化，已取消回原点，请重新按 h 核对")
+
+
+def return_home(robot, cam, c, home, log, *, confirmed_start):
+    """空载返回本次记录的高位原点。复用直线分段预检、运动监控和到位检查。"""
+    require(home is not None, "缺少原点，禁止回原点")
+    goal, goal_q = home
+    vertical(goal)
+    check_home_height(c, goal)
+    require(1 <= c["speed"] <= 60 and 1 <= c["contact_speed"] <= 10, "速度配置越界")
+
+    def read_start():
+        cam.check_stream()
+        require(registered(cam.last, c).serial == c["serial"], "标定相机不匹配")
+        return static_flange(robot, c)
+
+    # 复制反馈快照，避免倒计时期间设备更新同一块内存而掩盖位姿变化。
+    start, start_q = (value.copy() for value in read_start())
+    check_home_start(confirmed_start, start, start_q)
+    require(start[2, 3] >= origin(c) - 0.05, "当前位置低于接触 Z，请检查现场")
+    # 不在低位斜行或转腕。先竖直撤离，再在两端较高处横移和调整朝向。
+    high = max(start[2, 3], goal[2, 3])
+    # 近桌面先低速撤离 15 mm。整段升高都用接触限速会超过驱动的单指令超时。
+    retract = start.copy()
+    if start[2, 3] < origin(c) + c["clearance"]:
+        retract[2, 3] = min(start[2, 3] + 15, high)
+    lift = start.copy()
+    lift[2, 3] = high
+    across = lift.copy()
+    across[:2, 3] = goal[:2, 3]
+    turn = goal.copy()
+    turn[2, 3] = high
+    path = []
+    last = start
+    for step in (Step("低速撤离", retract, slow=True), Step("竖直提升", lift),
+                 Step("高位横移", across), Step("恢复原点朝向", turn), Step("竖直回原点", goal)):
+        d, angle = distance(last, step.m)
+        if d > 0.05 or angle > 0.05:
+            path.append(step)
+            last = step.m
+    if not path:
+        require(np.max(abs(start_q - goal_q)) < 0.5, "原点关节角不一致")
+        return "已在原点，未发送运动指令"
+    steps = motion_steps(path, dict(observe=start, travel_z=start[2, 3]))
+
+    def preflight():
+        items = robot.check(steps)
+        require(len(items) >= len(steps) and items[-1][0] is steps[-1], "回程预检不完整")
+        require(np.max(abs(items[0][1] - start_q)) < 0.5, "回程预检起始关节发生变化")
+        require(np.max(abs(items[-1][2] - goal_q)) < 0.5, "回程预检未到达原点关节角")
+        return items
+
+    preflight()
+    log(f"回原点预检通过，横移高度 {high:.2f} mm。3 秒后真实运动，按 Esc 停止。")
+    robot.delay(3)
+    now, joints = read_start()
+    check_home_start((start, start_q), now, joints)
+    items = preflight()
+    robot.start(cam.check_stream)
+    for item in items:
+        robot.guard(True)
+        require(not robot.output(), "回原点时吸气已开启")
+        log(item[0].label)
+        robot.move(item, speed_limit=3 if item[0].slow else 30)
+    actual, joints = read_start()
+    d, angle = distance(actual, goal)
+    require(d < 1 and angle < 0.5 and np.max(abs(joints - goal_q)) < 0.5, "未到达记录的原点")
+    return f"已回原点 XYZ {actual[:3, 3].round(2)} mm"
 
 
 def stationary(robot, cam, cfg):

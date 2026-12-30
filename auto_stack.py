@@ -8,23 +8,23 @@ import cv2 as cv
 import numpy as np
 
 from calibration import station
-from calibration.contact import direct
+from calibration.contact import direct, static_flange
 from camera.realsense_camera import Camera, registered
 from coordinate import require
 from planner import clear, continuous, plan, route, stack_on
 from robot.robot_controller import Robot
-from stacking import execute, observe
+from stacking import check_home_height, check_home_start, execute, observe, return_home
 from utils import load_config, setup_logging, stop_detail
 from vision.preview import label_image, render
 
 WINDOW = "E6 - D435i"
 KEYS = "p 静止预览 | r 重连 | q 退出 | s 启动"
-CONFIRM = "新 XY 标定待确认。末端安装未变且接触 Z、补偿、半径仍适用时按 c 确认；已改变请按 z 重新记录。"
-HELP = f"""Esc 请求停止，软件停止不能替代实体急停。需要记录桌面接触 Z 时按 z。
-按 s 即确认 TCP 模式、User 0 / Tool 0、空载、吸气关闭、人员撤离、路径及线缆净空、实体急停可用。
+HELP = f"""Esc 请求停止，软件停止不能替代实体急停。
+按 s 或确认回原点前，核对 TCP 模式、User 0 / Tool 0、空载、吸气关闭、人员撤离、路径及线缆净空、实体急停可用。
 视野不能证明路线安全。前段横移可能较低，抓顶块可能保留中层朝向。
 预检后倒计时 3 秒开始真实运动，途中不复拍，无法识别空吸、掉落或移位。全程观察并目视验收。
-请点击图像窗后按键，无需回车。{KEYS}"""
+请点击图像窗后按键，无需回车。{KEYS}
+c 重记接触 Z | o 记录原点 | h 回原点"""
 
 
 class StackTask:
@@ -35,7 +35,10 @@ class StackTask:
         self.robot = self.camera = self.stopping = self.worker = None
         self.selection = self.frozen = None
         self.stop_event = threading.Event()
-        self.busy = self.switching = self.pending_z = self.previewing = False
+        self.busy = self.switching = self.previewing = False
+        self.pending = self.home_start = None
+        self.home = None  # 本次运行的法兰位姿和关节角，独立于每轮叠放的观察位。
+        self.first_connection = True
         self.last_error = self.last_mode = None
         self.task_id = 0
         self.result = ""
@@ -48,7 +51,7 @@ class StackTask:
                  f"接触速度 {c['contact_speed']} mm/s")
         self.log("快捷直线段由驱动按基础速度的 1.2 倍取整，最高 60 mm/s。")
         if c["contact_flange_z"] is None:
-            self.log("缺少有效接触记录，请按 z 记录桌面高度")
+            self.log("缺少有效接触记录，请按 c 记录桌面高度")
 
     def command(self, key):
         if key == "esc":
@@ -56,47 +59,64 @@ class StackTask:
             return
         if self.busy or (self.stopping and self.stopping.is_alive()):
             return  # 忙时不排队，尤其不能在任务结束后执行之前按下的 s。
-        if self.pending_z:
-            self.pending_z = False
-            if key == "y":
-                self.invalidate()
-                self.run(self.record_z)
+        if self.pending:
+            action, start = self.pending, self.home_start
+            self.invalidate()
+            if key != "y":
+                self.log("已取消回原点" if action == "h" else "已取消记录桌面 Z")
+            elif not self.robot or not self.camera or self.robot.abort.is_set():
+                self.log("请检查设备状态，确认后按 r 重连")
+            elif action == "h":
+                self.run(self.go_home, start)
             else:
-                self.log("已取消记录桌面 Z")
+                self.run(self.record_z)
             return
         if key == "r":
             self.invalidate()
             self.run(self.connect_devices, switching=True)
         elif not self.robot or not self.camera or self.robot.abort.is_set():
             self.log("请检查设备状态，确认后按 r 重连")
-        elif key == "c" and self.c.get("pending_xy"):
+        elif key == "o":
             self.invalidate()
-            self.run(self.confirm_mount)
-        elif key == "z":
-            self.pending_z = True
+            self.run(self.record_home)
+        elif key == "h":
+            self.invalidate()
+            if self.home is None:
+                self.log("没有有效原点，请先按 o 记录")
+                return
+            try:
+                check_home_height(self.c, self.home[0])
+                state = self.robot.guard(True)
+            except RuntimeError as exc:
+                self.log(f"不能回原点，{exc}")
+                return
+            # 保存按 h 时的独立快照，避免新反馈改写待确认的起点。
+            self.home_start = state.flange.copy(), state.joints.copy()
+            self.pending = "h"
+            self.log(f"起点 XYZ {self.home_start[0][:3, 3].round(2)} → 原点 XYZ {self.home[0][:3, 3].round(2)} mm。"
+                     "将真实运动，请保持静止，确认空载、吸气关闭，竖直和横移路径及转动范围净空。"
+                     "按 y 确认，其他键取消。")
+        elif key == "c":
+            self.pending = "c"
             self.log("确认吸盘竖直轻触空桌面，空载且吸气关闭？记录当前法兰 Z 不会移动机械臂，"
-                     "补偿将归零。" + ("半径需重新填写。" if self.c.get("pending_xy")
-                                    or self.c.get("station_changed") else "")
+                     "补偿将归零。" + ("半径需重新填写。" if self.c.get("station_changed") else "")
                      + "按 y 确认，其他键取消。")
         elif key in ("p", "s"):
             if self.c["contact_flange_z"] is None:
                 self.invalidate()
-                self.log("仅显示实时画面，请按 z 记录桌面高度")
+                self.log("仅显示实时画面，请按 c 记录桌面高度")
             elif key == "p":
                 self.invalidate()
                 self.previewing = True
                 self.run(self.preview)
-            elif self.c.get("pending_xy"):
-                self.log(CONFIRM)
             elif not self.c["tool_radius"]:
-                self.log("现场参数已失效，请按 z 重新记录" if self.c.get("station_changed")
-                         else "缺少实测末端半径，禁止启动")
+                self.log("缺少实测末端半径，禁止启动")
             else:
                 self.run(self.motion)
 
     def invalidate(self):
         self.selection = self.frozen = None
-        self.pending_z = False
+        self.pending = self.home_start = None
 
     def disconnect(self):
         for name in ("robot", "camera"):
@@ -115,14 +135,19 @@ class StackTask:
         except Exception:
             self.disconnect()
             raise
-        hint = f"\n{CONFIRM}" if self.c.get("pending_xy") else ""
-        return f"已连接，标定相机 {self.c['serial']} 核对通过。\n{HELP}{hint}"
+        if self.first_connection:
+            self.first_connection = False
+            try:
+                self.log(self.record_home())
+            except Exception as exc:
+                self.log(f"启动原点未记录：{exc}。检查后可按 o 记录。")
+        return f"已连接，标定相机 {self.c['serial']} 核对通过。\n{HELP}"
 
     def frame(self):
         if self.switching or not self.camera or not self.robot:
             return None
         try:
-            state = self.robot.fb.state()
+            state = self.home_feedback(self.home_start) if self.pending == "h" else self.robot.fb.state()
             self.camera.check_stream()
             if self.last_mode != state.mode:
                 self.last_mode = state.mode
@@ -159,11 +184,32 @@ class StackTask:
         self.parameters()
         return result
 
-    def confirm_mount(self):
-        self.camera.check()
-        registered(self.camera.last, self.c)
-        require(not self.robot.abort.is_set(), "设备已锁定，请检查后重连")
-        return station.confirm_mount(self.c, self.cfg)
+    def record_home(self):
+        try:
+            pose, joints = static_flange(self.robot, self.c)
+            require(joints.shape == (6,) and np.isfinite(joints).all(), "原点关节反馈无效")
+            check_home_height(self.c, pose)
+        except RuntimeError as exc:
+            if self.home is not None and not self.stop_event.is_set():
+                raise RuntimeError(f"{exc}。已保留旧原点 XYZ {self.home[0][:3, 3].round(2)} mm") from exc
+            raise
+        self.home = pose.copy(), joints.copy()
+        return f"已记录本次原点 XYZ {pose[:3, 3].round(2)} mm，关节角 {joints.round(2)}°"
+
+    def home_feedback(self, start):
+        """等待确认时只读本地反馈，保持图像窗响应。"""
+        try:
+            state = self.robot.guard(True)
+        except RuntimeError as exc:
+            if self.stop_event.is_set():
+                raise
+            raise RuntimeError(f"{exc}。已取消回原点，请检查后重新按 h") from exc
+        check_home_start(start, state.flange, state.joints)
+        return state
+
+    def go_home(self, start):
+        self.home_feedback(start)
+        return return_home(self.robot, self.camera, self.c, self.home, self.log, confirmed_start=start)
 
     def current(self):
         c = station.current_station(self.robot, self.camera, self.c)
@@ -175,9 +221,6 @@ class StackTask:
         c = self.current()
         scene = observe(self.robot, self.camera, c)
         radius = c["tool_radius"]
-        if c.get("pending_xy"):
-            self.show_scene(scene, (), 0)
-            return f"识别 {len(scene.blocks)} 块，未规划。{CONFIRM}"
         self.show_scene(scene, (), radius)
         if not radius:
             return f"识别 {len(scene.blocks)} 块，填实测末端半径后可规划叠放"
@@ -194,7 +237,6 @@ class StackTask:
         return "预览从下到上 " + " → ".join(f"#{b.id} {b.color}" for b in order)
 
     def motion(self):
-        require(not self.c.get("pending_xy"), CONFIRM)
         order = self.selection
         self.invalidate()
         c = self.current()
@@ -202,10 +244,10 @@ class StackTask:
         self.robot.guard(True)
         return notice
 
-    def run(self, job, switching=False):
+    def run(self, job, *args, switching=False):
         self.task_id += 1
         names = {"connect_devices": "连接设备", "preview": "静止预览", "record_z": "记录接触 Z",
-                 "confirm_mount": "确认末端安装",
+                 "record_home": "记录原点", "go_home": "回原点预检",
                  "motion": "已确认清场，开始识别与规划。途中不复拍，请全程观察。"}
         self.log(f"任务 {self.task_id} · {names.get(job.__name__, job.__name__)}")
         self.busy = True
@@ -216,7 +258,7 @@ class StackTask:
         def work():
             value, err = None, ""
             try:
-                value = job()
+                value = job(*args)
                 require(not self.stop_event.is_set(), "已请求停止，请检查设备后重连")
             except Exception as exc:
                 err = str(exc) or repr(exc)

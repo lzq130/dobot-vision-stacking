@@ -688,12 +688,37 @@ class IndependentApps(unittest.TestCase):
         self.assertFalse(list(fresh.iterdir()))
         self.assertEqual(self.path.read_bytes(), original)
 
-    def test_paths_contact_and_identity(self):
+    def contact_config_file(self):
         cfg_file = self.root / "config.yaml"
         data = yaml.safe_load(CONFIG.read_text(encoding="utf8"))
         data.update(contact=None, contact_flange_z=None, stack_z_offset=-1.4)
         data["paths"] = dict(xy_results="results", xy_reports="报告 A", logs="记录", calibration_file=None)
         cfg_file.write_text(yaml.safe_dump(data), encoding="utf8")
+        return cfg_file
+
+    def test_tuning_preserves_recorded_contact_on_reload(self):
+        file = self.contact_config_file()
+        cfg = load_config(file)
+        robot = arm()
+        station.record_z(robot, station.load_station(cfg, lambda _: None), cfg, file)
+        saved = yaml.safe_load(file.read_text(encoding="utf8"))
+        saved.update(tool_radius=35.0, stack_z_offset=-1.4)
+        tuning = dict(speed=32, contact_speed=5, clearance=60, lift=18, suction_s=0.9, release_s=0.4)
+        for changes in [{key: value} for key, value in tuning.items()] + [tuning]:
+            with self.subTest(changes=changes):
+                file.write_text(yaml.safe_dump({**saved, **changes}), encoding="utf8")
+                before = file.read_bytes()
+                ready = station.load_station(load_config(file), lambda _: None)
+                self.assertEqual({k: ready[k] for k in changes}, changes)
+                self.assertEqual(ready["contact"], saved["contact"])
+                self.assertEqual(ready["contact_flange_z"], robot.m[2, 3])
+                self.assertEqual(ready["stack_z_offset"], -1.4)
+                self.assertEqual(ready["tool_radius"], 35.0)
+                self.assertFalse(ready.get("station_changed"))
+                self.assertEqual(file.read_bytes(), before)
+
+    def test_paths_contact_and_identity(self):
+        cfg_file = self.contact_config_file()
         cfg = load_config(cfg_file)
         self.assertEqual(station.selected_file(cfg), self.path)
         self.assertEqual(cfg["paths"]["xy_reports"], self.root / "报告 A")
@@ -723,19 +748,37 @@ class IndependentApps(unittest.TestCase):
         self.assertEqual(restored["contact_flange_z"], 98.5)
         self.assertEqual(restored["tool_radius"], 46)
         self.assertEqual(restored["stack_z_offset"], 0.2)
-        changed = station.load_station(dict(cfg, speed=30), lambda line: None)
-        self.assertIsNone(changed["contact_flange_z"])
-        self.assertEqual(changed["tool_radius"], 0)
-        self.assertEqual(changed["stack_z_offset"], 0)
-        base = {key: cfg["contact"][key] for key in ("contact_pose", "contact_joints", "contact_at")}
-        cfg["contact"]["base_signature"] = station.base_signature(cfg, restored, base)
+        other_compression = 0.0 if cfg["station"]["compression"] else 1.0
+        for key, value in (("ip", "other"), ("dashboard", cfg["dashboard"] + 1),
+                           ("feedback", cfg["feedback"] + 1), ("output", 2), ("active", 1 - cfg["active"]),
+                           ("station", dict(cfg["station"], compression=other_compression)),
+                           ("contact", dict(cfg["contact"], contact_joints=[1] * 6))):
+            with self.subTest(key=key):
+                changed = station.load_station({**cfg, key: value}, lambda _: None)
+                self.assertTrue(changed["station_changed"])
+                self.assertIsNone(changed["contact_flange_z"])
+                self.assertEqual(changed["tool_radius"], 0)
+                self.assertEqual(changed["stack_z_offset"], 0)
+        with self.assertRaisesRegex(RuntimeError, "接触 Z 与原姿态不一致"):
+            station.load_station(dict(cfg, contact_flange_z=99.0), lambda _: None)
         second = self.path.with_name("20260102.yaml")
-        second.write_bytes(self.path.read_bytes())
-        switched = dict(cfg, paths=dict(cfg["paths"], calibration_file=second))
-        ready = station.load_station(switched, lambda line: None)
-        self.assertEqual(ready["contact_flange_z"], 98.5)
-        self.assertEqual(ready["tool_radius"], 0)
-        self.assertEqual(ready["stack_z_offset"], 0)
+        data = yaml.safe_load(self.path.read_text(encoding="utf8"))["data"]
+        data["id"] = second.stem
+        params = data["parameters"]
+        params["hand"][0][3] += 0.1
+        second.write_text(yaml.safe_dump(dict(data=data, sha256=exchange.digest(data))), encoding="utf8")
+        before = cfg_file.read_bytes()
+        for pinned in (None, second):
+            switched = dict(cfg, paths=dict(cfg["paths"], calibration_file=pinned))
+            ready = station.load_station(switched, lambda line: None)
+            self.assertEqual(ready["hand"], params["hand"])
+            self.assertEqual(ready["contact_flange_z"], 98.5)
+            self.assertEqual(ready["tool_radius"], 46)
+            self.assertEqual(ready["stack_z_offset"], 0.2)
+        self.assertEqual(cfg_file.read_bytes(), before)
+        params["serial"] = params["camera_model"]["serial"] = "other"
+        second.write_text(yaml.safe_dump(dict(data=data, sha256=exchange.digest(data))), encoding="utf8")
+        self.assertIsNone(station.load_station(switched, lambda line: None)["contact_flange_z"])
         for key, value in (("stack_z_offset", -2.1), ("stack_z_offset", 0.15),
                            ("tool_radius", 501), ("tool_radius", -1), ("compression", None)):
             bad = dict(cfg, **{key: value}) if key != "compression" else dict(

@@ -46,7 +46,7 @@ def load_config(file=CONFIG):
 
 
 def save_contact(file, snapshot, record):
-    """按需更新现场记录或 XY 确认信息，保留其余配置和注释。"""
+    """按需更新现场记录，保留其余配置和注释。"""
     file = Path(file)
     raw = file.read_text(encoding="utf-8")
     require(load_config(file) == snapshot, "配置已被修改，请重启后再记录")

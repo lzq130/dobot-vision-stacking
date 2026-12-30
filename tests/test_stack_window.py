@@ -33,7 +33,7 @@ class OffsetRobot(DemoRobot):
         self.camera_y = 95
 
     def guard(self, *args):
-        return SimpleNamespace(flange=self.m, joints=np.zeros(6), queued=False)
+        return SimpleNamespace(flange=self.m, joints=np.zeros(6), queued=False, mode=5)
 
     def capture(self):
         f = frame([])
@@ -696,20 +696,308 @@ class StackTaskTests(unittest.TestCase):
         r.close.assert_called_once()
         self.assertFalse(r.history)
 
+    def test_out_of_range_tuning_still_blocks_motion(self):
+        for key, value in (("speed", 61), ("contact_speed", 11), ("clearance", 24),
+                           ("lift", 26), ("suction_s", 0), ("release_s", 5.1)):
+            with self.subTest(key=key):
+                w = self.quick_window()
+                w.c[key] = value
+                w.robot.start = Mock()
+                self.run_command(w, "s")
+                self.assertIn("参数越界", w.result)
+                w.robot.start.assert_not_called()
+                self.assertFalse(w.robot.history)
+
     def test_missing_contact_and_confirm_z(self):
         w = self.quick_window()
         w.c["contact_flange_z"] = None
         with patch.object(station, "record_z", return_value="记录成功") as save:
             w.command("p")
             w.command("s")
-            w.command("z")
+            w.command("c")
             w.command("")
             w.command("y")
             save.assert_not_called()
-            w.command("z")
+            w.command("c")
             self.run_command(w, "y")
             save.assert_called_once()
         self.assertFalse(w.robot.history)
+
+    def test_startup_home_and_reconnect(self):
+        w = self.quick_window()
+        r = w.robot
+        initial = r.m.copy()
+        with patch("auto_stack.Camera", return_value=w.camera), patch("auto_stack.Robot", return_value=r):
+            self.run_command(w, "r")
+            r.m[0, 3] += 20
+            self.run_command(w, "r")
+            np.testing.assert_array_equal(w.home[0], initial)
+            self.run_command(w, "o")
+            np.testing.assert_array_equal(w.home[0], r.m)
+            self.assertFalse(np.shares_memory(w.home[0], r.m))
+            r.on = True
+            r.m[0, 3] += 10
+            self.run_command(w, "o")
+            self.assertIn("吸气", w.result)
+            self.assertNotEqual(w.home[0][0, 3], r.m[0, 3])
+        self.assertFalse(r.history)
+
+    def home_window(self):
+        w = self.quick_window()
+        r = w.robot
+        self.run_command(w, "o")
+        r.m[:3, 3] = [80, 0, 100]
+        r.check = Mock(side_effect=lambda path: [(s, np.zeros(6), np.zeros(6)) for s in path])
+        r.start = Mock()
+        r.move = Mock(side_effect=lambda item, **kw: FakeRobot.move(r, item))
+        return w
+
+    def test_low_startup_does_not_set_home_and_limit_is_inclusive(self):
+        w = self.quick_window()
+        r = w.robot
+        w.c["clearance"] = 55
+        minimum = w.c["contact_flange_z"] + 20 + w.c["clearance"]
+        r.m[2, 3] = minimum - 0.01
+        with patch("auto_stack.Camera", return_value=w.camera), patch("auto_stack.Robot", return_value=r):
+            self.run_command(w, "r")
+        self.assertIsNone(w.home)
+        self.assertIn("原点高度不足", self.logs(w))
+        w.command("h")
+        self.assertIsNone(w.pending)
+        r.m[2, 3] = minimum
+        self.run_command(w, "o")
+        self.assertEqual(w.home[0][2, 3], minimum)
+        self.assertFalse(r.history)
+
+    def test_bad_home_record_preserves_previous_target(self):
+        w = self.home_window()
+        r, original = w.robot, w.home
+        for contact in (100, None):
+            with self.subTest(contact=contact):
+                w.c["contact_flange_z"] = contact
+                self.run_command(w, "o")
+                self.assertIn("已保留旧原点", w.result)
+                self.assertIs(w.home, original)
+                r.move.assert_not_called()
+        w.c["contact_flange_z"] = 100
+        w.command("h")
+        self.run_command(w, "y")
+        np.testing.assert_array_equal(r.m, original[0])
+        self.assertIn("已回原点", w.result)
+
+    def test_home_confirmation_requires_unchanged_pose_and_joints(self):
+        for change in ("position", "rotation", "joints"):
+            with self.subTest(change=change):
+                w = self.home_window()
+                r = w.robot
+                # 模拟驱动反复更新同一个数组，按 h 时必须复制位姿和关节。
+                state = r.guard(True)
+                r.guard = Mock(return_value=state)
+                w.command("h")
+                if change == "position":
+                    r.m[0, 3] += 0.06
+                elif change == "rotation":
+                    a = np.deg2rad(0.06)
+                    r.m[:3, :2] = r.m[:3, :2] @ np.array([[np.cos(a), -np.sin(a)],
+                                                           [np.sin(a), np.cos(a)]])
+                else:
+                    state.joints[2] += 0.5
+                self.run_command(w, "y")
+                self.assertIn("重新按 h", w.result)
+                self.assertIsNone(w.home_start)
+                w.command("y")
+                self.assertFalse(w.busy)
+                r.check.assert_not_called()
+                r.start.assert_not_called()
+                r.move.assert_not_called()
+
+    def test_home_change_seen_while_waiting_cannot_be_undone_by_moving_back(self):
+        w = self.home_window()
+        r = w.robot
+        w.command("h")
+        self.assertIsNotNone(w.frame())
+        r.m[0, 3] += 2
+        w.frame()
+        r.m[0, 3] -= 2
+        self.assertIsNone(w.pending)
+        self.assertIsNone(w.home_start)
+        self.assertIn("重新按 h", self.logs(w))
+        w.command("y")
+        r.check.assert_not_called()
+        r.move.assert_not_called()
+        w.command("h")
+        self.run_command(w, "y")
+        self.assertIn("已回原点", w.result)
+
+    def test_home_invalid_feedback_cancels_confirmation(self):
+        w = self.home_window()
+        r = w.robot
+        w.command("h")
+        with patch.object(r, "guard", side_effect=RuntimeError("反馈过期")):
+            w.frame()
+            self.assertIsNone(w.pending)
+            w.command("h")
+            self.assertIsNone(w.pending)
+        w.command("y")
+        self.assertFalse(w.busy)
+        self.assertIn("反馈过期", self.logs(w))
+        r.check.assert_not_called()
+        r.move.assert_not_called()
+
+    def test_home_rechecks_static_pose_before_preflight(self):
+        w = self.home_window()
+        r = w.robot
+        w.command("h")
+        # y 时的反馈仍匹配，但实际静止采样读到的起点已经改变。
+        with patch("stacking.static_flange") as read:
+            changed = r.m.copy()
+            changed[1, 3] += 1
+            read.return_value = changed, np.zeros(6)
+            self.run_command(w, "y")
+        self.assertIn("重新按 h", w.result)
+        r.check.assert_not_called()
+        r.start.assert_not_called()
+        r.move.assert_not_called()
+
+    def test_home_stop_discards_confirmation(self):
+        w = self.home_window()
+        w.command("h")
+        self.assertIsNotNone(w.home_start)
+        w.command("esc")
+        w.stopping.join(2)
+        w.command("y")
+        self.assertIsNone(w.pending)
+        self.assertIsNone(w.home_start)
+        self.assertTrue(w.robot.abort.is_set())
+        w.robot.start.assert_not_called()
+        w.robot.move.assert_not_called()
+
+    def test_home_rechecks_height_after_contact_z_changes(self):
+        w = self.home_window()
+        w.c["contact_flange_z"] = w.home[0][2, 3] - w.c["clearance"] - 19
+        w.command("h")
+        self.assertIn("原点高度不足", self.logs(w))
+        self.assertIsNone(w.pending)
+        w.command("y")
+        w.robot.check.assert_not_called()
+        w.robot.move.assert_not_called()
+
+    def test_return_home_explicit_and_checked(self):
+        w = self.home_window()
+        r = w.robot
+        w.selection = ("old",)
+        w.command("h")
+        w.command("s")
+        self.assertIsNone(w.home_start)
+        w.command("y")
+        self.assertFalse(w.busy)
+        self.assertIsNone(w.selection)
+        self.assertFalse(r.history)
+        w.command("h")
+        self.run_command(w, "y")
+        self.assertIn("已回原点", w.result)
+        self.assertEqual(r.check.call_count, 2)
+        r.start.assert_called_once_with(w.camera.check_stream)
+        self.assertEqual(r.history, ["低速撤离", "竖直提升", "高位横移"])
+        first = r.move.call_args_list[0]
+        self.assertEqual(first.kwargs["speed_limit"], 3)
+        np.testing.assert_allclose(first.args[0][0].m[:3, 3], [80, 0, 115])
+        np.testing.assert_allclose(r.move.call_args_list[1].args[0][0].m[:3, 3], [80, 0, 500])
+        np.testing.assert_allclose(r.m, w.home[0])
+        w.command("h")
+        self.run_command(w, "y")
+        self.assertEqual(r.move.call_count, 3)
+        self.assertIn("已在原点", w.result)
+
+    def test_home_refuses_unsafe_conditions(self):
+        for case in ("missing", "low", "vacuum", "wrong_joint", "camera", "drift", "rejected", "stop"):
+            with self.subTest(case=case):
+                w = self.home_window()
+                r = w.robot
+                if case == "missing":
+                    w.c["contact_flange_z"] = None
+                elif case == "low":
+                    w.home[0][2, 3] = 101
+                elif case == "vacuum":
+                    r.on = True
+                elif case == "wrong_joint":
+                    w.home[1][0] = 3
+                elif case == "camera":
+                    w.camera.check_stream = Mock(side_effect=RuntimeError("无画面"))
+                elif case == "drift":
+                    def change(t):
+                        if t == 3:
+                            r.m[0, 3] += 1
+                    r.delay = change
+                elif case == "rejected":
+                    r.check.side_effect = RuntimeError("预检拒绝")
+                else:
+                    def cancel(t):
+                        if t == 3:
+                            w.command("esc")
+                            raise RuntimeError("任务已停止")
+                    r.delay = cancel
+                w.command("h")
+                if case in ("missing", "low"):
+                    self.assertIsNone(w.pending)
+                    self.assertIn("不能回原点", self.logs(w))
+                    w.command("y")
+                    self.assertFalse(w.busy)
+                else:
+                    self.run_command(w, "y")
+                r.start.assert_not_called()
+                r.move.assert_not_called()
+                self.assertFalse(r.history)
+
+    def test_home_stop_midway_never_continues(self):
+        w = self.home_window()
+        r = w.robot
+        r.start.side_effect = lambda watch: setattr(r, "active", True)
+        r.finish = Mock()
+        def stop_on_first(item, **kw):
+            FakeRobot.move(r, item)
+            w.command("esc")
+        def guard(*args):
+            if r.abort.is_set():
+                raise RuntimeError("任务已停止")
+            return OffsetRobot.guard(r)
+        r.guard = guard
+        r.move.side_effect = stop_on_first
+        w.command("h")
+        self.run_command(w, "y")
+        self.assertEqual(r.history, ["低速撤离"])
+        self.assertTrue(r.abort.is_set())
+        r.finish.assert_called_once()
+        w.command("h")
+        self.assertIsNone(w.pending)
+
+    def test_home_driver_preflight_rotation_and_descent(self):
+        w = self.home_window()
+        r = w.robot
+        r.m[2, 3] = 550
+        r.m[:3, :2] = r.m[:3, :2] @ np.array([[0, -1], [1, 0]])
+        r.api = Mock()
+        r.api.call.side_effect = lambda cmd: [0] * 6 if cmd.startswith("InverseKin") else [0]
+        r.check = lambda path: Robot.check(r, path)
+        w.command("h")
+        self.run_command(w, "y")
+        self.assertEqual(r.history, ["高位横移", "恢复原点朝向", "竖直回原点"], w.result)
+        self.assertTrue(any(call.args[0].startswith("CheckOddMovL") for call in r.api.call.call_args_list))
+        np.testing.assert_allclose(r.m, w.home[0])
+
+    def test_stop_message_once_but_keep_feedback(self):
+        for detail in ("", "Stop 已应答，反馈为空闲或未使能", "Stop 未收到成功应答，停止未确认"):
+            w = self.quick_window()
+            r = w.robot
+            r.fault = "已请求停止" + ("。" + detail if detail else "")
+            for _ in range(2):
+                w.command("esc")
+                w.stopping.join(2)
+            w.complete(None, r.fault)
+            self.assertEqual(self.logs(w).count("已请求停止"), 1)
+            if detail:
+                self.assertEqual(self.logs(w).count(detail), 1)
+            self.assertTrue(r.abort.is_set())
 
     def test_missing_visible_area_never_downgrades(self):
         w = self.quick_window()
