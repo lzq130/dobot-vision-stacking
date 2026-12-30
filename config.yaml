@@ -20,8 +20,8 @@ stack_z_offset: -1.4   # 负值更低，允许 -2.0 到 2.0
 tool_radius: 35.0      # 实测最大半径，待测时设为 null
 
 # 速度 mm/s，高度 mm。调整这四项或吸放等待时间后重启即可，无需重记接触 Z。
-speed: 50
-contact_speed: 8
+speed: 60
+contact_speed: 9
 clearance: 45
 lift: 20
 

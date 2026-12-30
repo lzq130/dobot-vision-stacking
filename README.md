@@ -47,7 +47,7 @@ config.yaml为配置文件，一般不用改。
 
 
 
-#使用说明
+# 使用说明
 
 *使用前提前安装好包 requirements.txt*
 
