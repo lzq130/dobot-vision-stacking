@@ -3,6 +3,7 @@ logs/
 *.log
 data/
 docs/
+tests
 
 # --- Markdown 文档 ---
 AGENTS.md
