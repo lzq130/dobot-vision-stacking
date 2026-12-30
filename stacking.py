@@ -13,6 +13,8 @@ from planner import Step, validate, route, plan, confirm_selection, stack_on, cl
 from planner import continuous, empty_support, SelectionError, stack_routes
 from vision.layout import transfer_issue
 
+AUTO_TILT_LIMIT_DEG = 25.0
+
 
 def check_home_height(c, pose):
     """记录和回程采用同一高度下限，重记接触 Z 后也要重新核对。"""
@@ -31,6 +33,67 @@ def check_home_start(reference, pose, joints):
             "起始位姿或关节发生变化，已取消回原点，请重新按 h 核对")
 
 
+def flange_tilt(m):
+    """返回法兰 Z 轴偏离竖直向下的角度。"""
+    return float(np.degrees(np.arccos(np.clip(-m[2, 2], -1.0, 1.0))))
+
+
+def downward_rotation(m):
+    """把法兰 Z 轴校正到向下，同时保留当前绕 Z 轴的旋转。"""
+    rotation = np.asarray(m, dtype=float)[:3, :3]
+    x = rotation[:, 0].copy()
+    x[2] = 0.0
+    length = np.linalg.norm(x)
+    require(length > 1e-6, "无法保持当前绕 Z 轴的旋转")
+    x /= length
+    z = np.array([0.0, 0.0, -1.0])
+    y = np.cross(z, x)
+    return np.column_stack((x, y, z))
+
+
+def home_flange(robot, cfg):
+    """核对空载、静止和反馈，但允许回程起点有小角度倾斜。"""
+    require(cfg.get("output") == 1 and cfg.get("active") in (0, 1), "请检查吸盘输出配置")
+    robot.guard(True)
+    require(not robot.output(), "请先确认空载并关闭吸气")
+    before = robot.current()
+    robot.delay(0.25)
+    m = robot.current()
+    require(not robot.output(), "吸盘状态发生变化")
+    state = robot.guard(True)
+    for other in (before, state.flange):
+        d, a = distance(other, m)
+        require(d <= 0.05 and a <= 0.05, "法兰未静止或反馈不一致")
+    return m, state.joints
+
+
+def correct_flange_tilt(robot, cam, c, log):
+    """抓取启动时只校正法兰 Z 轴方向并保留绕 Z 轴旋转。"""
+    actual = robot.current()
+    tilt = flange_tilt(actual)
+    if tilt <= 0.2:
+        return False
+    require(tilt <= AUTO_TILT_LIMIT_DEG,
+            f"当前法兰倾斜 {tilt:.2f}°，超过自动校正上限 {AUTO_TILT_LIMIT_DEG:.1f}°，请手动校正后重新启动")
+    target = actual.copy()
+    target[:3, :3] = downward_rotation(actual)
+    item, = robot.check([Step("自动校正法兰姿态", target)])
+    start_q = robot.guard(True).joints.copy()
+    already_active = robot.active
+    if not already_active:
+        robot.start(cam.check_stream)
+    try:
+        log(f"当前法兰倾斜 {tilt:.2f}°，自动校正法兰 Z 轴方向并保留绕 Z 轴旋转。3 秒后开始校正，按 Esc 停止。")
+        robot.delay(3)
+        now = robot.current()
+        check_home_start((actual, start_q), now, robot.guard(True).joints)
+        robot.move(item)
+    finally:
+        if not already_active:
+            robot.finish()
+    return True
+
+
 def return_home(robot, cam, c, home, log, *, confirmed_start):
     """空载返回本次记录的高位原点。复用直线分段预检、运动监控和到位检查。"""
     require(home is not None, "缺少原点，禁止回原点")
@@ -42,11 +105,16 @@ def return_home(robot, cam, c, home, log, *, confirmed_start):
     def read_start():
         cam.check_stream()
         require(registered(cam.last, c).serial == c["serial"], "标定相机不匹配")
-        return static_flange(robot, c)
+        return home_flange(robot, c)
 
     # 复制反馈快照，避免倒计时期间设备更新同一块内存而掩盖位姿变化。
     start, start_q = (value.copy() for value in read_start())
     check_home_start(confirmed_start, start, start_q)
+    tilt = flange_tilt(start)
+    require(tilt <= AUTO_TILT_LIMIT_DEG,
+            f"当前法兰倾斜 {tilt:.2f}°，超过自动校正上限 {AUTO_TILT_LIMIT_DEG:.1f}°，请手动校正后重新按 h")
+    if tilt > 0.2:
+        log(f"当前法兰倾斜 {tilt:.2f}°，在自动校正范围内，将在高位恢复原点姿态。")
     require(start[2, 3] >= origin(c) - 0.05, "当前位置低于接触 Z，请检查现场")
     # 不在低位斜行或转腕。先竖直撤离，再在两端较高处横移和调整朝向。
     high = max(start[2, 3], goal[2, 3])

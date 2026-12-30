@@ -13,7 +13,8 @@ from camera.realsense_camera import Camera, registered
 from coordinate import require
 from planner import clear, continuous, plan, route, stack_on
 from robot.robot_controller import Robot
-from stacking import check_home_height, check_home_start, execute, observe, return_home
+from stacking import (check_home_height, check_home_start, correct_flange_tilt,
+                      execute, observe, return_home)
 from utils import load_config, setup_logging, stop_detail
 from vision.preview import label_image, render
 
@@ -99,8 +100,7 @@ class StackTask:
         elif key == "c":
             self.pending = "c"
             self.log("确认吸盘竖直轻触空桌面，空载且吸气关闭？记录当前法兰 Z 不会移动机械臂，"
-                     "补偿将归零。" + ("半径需重新填写。" if self.c.get("station_changed") else "")
-                     + "按 y 确认，其他键取消。")
+                     "补偿将归零，末端半径保持 config.yaml 当前值。按 y 确认，其他键取消。")
         elif key in ("p", "s"):
             if self.c["contact_flange_z"] is None:
                 self.invalidate()
@@ -239,6 +239,7 @@ class StackTask:
     def motion(self):
         order = self.selection
         self.invalidate()
+        correct_flange_tilt(self.robot, self.camera, self.c, self.log)
         c = self.current()
         notice = execute(self.robot, self.camera, c, "quick", self.log, self.show_scene, order)
         self.robot.guard(True)

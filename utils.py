@@ -22,7 +22,7 @@ def load_config(file=CONFIG):
     # 场景、规划策略和通过标记不能由配置文件注入。
     keys = set("""paths ip dashboard feedback board square_mm xy_travel_speed
                   contact_flange_z stack_z_offset tool_radius speed contact_speed
-                  clearance lift output active suction_s release_s station contact""".split())
+                  clearance lift output active suction_s release_s station""".split())
     extra = data.keys() - keys
     require(not extra, f"不支持的配置字段 {extra}，请核对原有现场限制")
     paths = data["paths"].copy()

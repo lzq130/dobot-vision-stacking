@@ -32,7 +32,7 @@ def validate(c):
     require(-2 <= c.get("quick_z_offset", 0) <= 2, "Z 补偿范围为 -2 到 +2 mm")
     require(c.get("hand") is not None, "请先完成三维手眼标定")
     extra = (
-        ("contact_pose", "contact_flange_z", "contact_joints") if direct(c) else ("tcp", "tcp_err")
+        ("contact_pose", "contact_flange_z") if direct(c) else ("tcp", "tcp_err")
     )
     visual = "visible_area" in c
     for k in ("bounds", "table_z", "visible_area" if visual else "radius", "observe", "observe_q", "hand", *extra):
